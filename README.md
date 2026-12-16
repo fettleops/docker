@@ -24,7 +24,14 @@ import docker.{compose, container, docker, network}
    vault, and a Compose project beside it.
    */
 role app(token: secret)
-  docker(users = ["deploy"])
+  // Container logs rotate at 10 MB, three files kept.
+  docker(
+    users = ["deploy"],
+    daemon = {
+      "log-driver": "json-file",
+      "log-opts": { "max-size": "10m", "max-file": "3" },
+    },
+  )
 
   network "app"
 
@@ -56,8 +63,10 @@ group web
 apply web as h -> app(secret.vault("secrets.vault", "apiToken"))
 ```
 
-The first run on web1 adds Docker's apt repository and its signing key,
-installs Docker Engine and the Compose plugin, puts `deploy` in the `docker`
+The first run on web1 writes `/etc/docker/daemon.json`, adds Docker's apt
+repository and its signing key (which fettle fetches and checks, so the host
+needs no `curl`), installs Docker Engine and the Compose plugin, puts
+`deploy` in the `docker`
 group, starts Docker and enables it at boot, makes the network `app`, writes
 the environment file, creates and starts the `web` container, writes
 `/srv/whoami/compose.yaml` and brings the project up. A second run plans
@@ -93,13 +102,32 @@ What an everyday user writes, beside Ansible's modules:
 ## The docker role
 
 ```fettle
-role docker(source: string = "docker", users: [string] = [])
+role docker(
+  source: string = "docker",
+  users: [string] = [],
+  daemon: {string: json} = {},
+)
 ```
 
 | Parameter | Default | Meaning |
 |---|---|---|
 | `source` | `"docker"` | `"docker"`: Docker's own repository; `"distro"`: the distribution's packages |
 | `users` | `[]` | Accounts put in the `docker` group |
+| `daemon` | `{}` | The daemon's settings, written as `/etc/docker/daemon.json`; none: no file |
+
+`daemon` takes [`daemon.json`'s
+settings](https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file)
+as written there, each value a string, number, bool, list or object:
+
+```fettle
+docker(
+  daemon = {
+    "data-root": "/srv/docker",
+    "live-restore": true,
+    "log-opts": { "max-size": "10m" },
+  },
+)
+```
 
 `"docker"` is the default because it gives the current Engine and the
 Compose v2 plugin on every distribution Docker supports; distributions ship
@@ -107,17 +135,26 @@ older Engines, and some (Debian 12) no Compose v2 at all.
 
 On every run, in this order, the role:
 
-1. with `source = "docker"`, adds Docker's repository for the host
+1. writes `daemon` as `/etc/docker/daemon.json` (`toPrettyJson`, mode
+   `0644`), before the packages, so the daemon's first start already reads
+   it (a `data-root` never sees data written to the default one); with no
+   settings it removes the file, and the daemon runs on its defaults;
+2. with `source = "docker"`, adds Docker's repository for the host
    (`download.docker.com`, by `host.codename` on Debian and Ubuntu) and its
-   signing key, pinned by its SHA-256;
-2. installs the packages: `docker-ce`, `docker-ce-cli`, `containerd.io` and
+   signing key, which fettle fetches itself and checks against its pinned
+   SHA-256, so the host needs neither `curl` nor `wget`;
+3. installs the packages: `docker-ce`, `docker-ce-cli`, `containerd.io` and
    `docker-compose-plugin` from Docker; from the distribution, `docker.io`
    with `docker-compose-v2` on Ubuntu and `docker-compose` on Debian 13 and
    later (Debian 12 has none), `moby-engine` and `docker-compose` on
    Fedora, `docker` and `docker-cli-compose` on Alpine;
-3. puts each of `users` in the `docker` group (`groupMember`), leaving
+4. puts each of `users` in the `docker` group (`groupMember`), leaving
    their other groups as they are;
-4. starts the `docker` service and enables it at boot.
+5. starts the `docker` service and enables it at boot, and restarts it
+   when `daemon.json` changed.
+
+As the role owns `daemon.json`, a host's own hand-written one is replaced,
+or with no `daemon` settings removed: move its settings into `daemon`.
 
 A member of `docker` controls the Docker daemon, which runs as root: give
 the group only to accounts you would give `sudo`. The two sources conflict:
@@ -291,8 +328,14 @@ compose file removed.
   file; the next run pulls it and makes the container again.
 - **A changed secret.** The `file` holding it changes, and fires
   `recreate` or `up`.
+- **Daemon settings.** A change to `daemon` rewrites `daemon.json` and
+  restarts Docker; containers with a restart policy come back up.
 - **Removal.** `present = false` on a container, compose project, network,
-  volume or image. Removals run after everything else, in reverse order.
+  volume or image. Removals run after everything else, in reverse order,
+  so declare a network, volume or image before the containers that use it:
+  then they are removed first, and Docker lets it go. Declared after them,
+  its removal runs first and Docker refuses it while they are there, so it
+  takes a second run.
 
 ## Distributions
 
@@ -300,6 +343,11 @@ Tested on Ubuntu 26.04 and Debian 12, with `source = "docker"`. Docker's
 repository also serves Ubuntu 22.04 and 24.04, Debian 11 and 13, Fedora and
 RHEL 8 to 10 with Rocky Linux and AlmaLinux; `source = "distro"` also
 covers Fedora and Alpine. Those are untested.
+
+The tests run Docker inside a container, where the default `overlay2`
+storage cannot mount, so their hosts take
+`daemon = { "storage-driver": "vfs" }`. That is for the tests only: a
+machine of its own keeps the default.
 
 ## License
 

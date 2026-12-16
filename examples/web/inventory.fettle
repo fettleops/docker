@@ -4,7 +4,14 @@ import docker.{compose, container, docker, network}
    vault, and a Compose project beside it.
    */
 role app(token: secret)
-  docker(users = ["deploy"])
+  // Container logs rotate at 10 MB, three files kept.
+  docker(
+    users = ["deploy"],
+    daemon = {
+      "log-driver": "json-file",
+      "log-opts": { "max-size": "10m", "max-file": "3" },
+    },
+  )
 
   network "app"
 

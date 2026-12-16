@@ -13,6 +13,18 @@ private settled(running: string, code: string, policy: string) -> bool =
 // The word at `i` of a line of the probe's output, or "".
 private word(words: [string], i: int) -> string = words.get(i).orElse("")
 
+/* A container as the container probe found it: the hash of the settings
+   it was made from (its `fettle.config` label, "" when there is no such
+   container), the ID of the image it runs, and whether it is settled.
+   */
+private data Seen(config: string, image: string, up: bool)
+
+private seen(w: [string]) -> Seen = Seen(
+  config = word(w, 0),
+  image = word(w, 1),
+  up = settled(word(w, 2), word(w, 3), word(w, 4)),
+)
+
 /* What the container probe reads of a container, as `docker inspect`'s
    template: its settings' hash, its image's ID, and its state.
    */
@@ -108,12 +120,11 @@ kind container(
     "networks": nets,
   }
   val hash = settings.toJson().sha256()
-  val found = tagged(probe.stdout, "container").get(0).orElse("").split(" ")
+  val c = seen(tagged(probe.stdout, "container").get(0).orElse("").split(" "))
   val now = tagged(probe.stdout, "image").get(0).orElse("")
-  val exists = word(found, 0) != ""
-  val same = word(found, 0) == hash && word(found, 1) == now
-  val up = settled(word(found, 2), word(found, 3), word(found, 4))
-  ok = if present then same && up else !exists
+  val exists = c.config != ""
+  val same = c.config == hash && c.image == now
+  ok = if present then same && c.up else !exists
 
   val first = nets.get(0).orElse("")
   val joined = nets.filter(n -> n != first)
@@ -132,7 +143,8 @@ kind container(
         docker network create "$$n" >/dev/null
     done
     docker rm -f $name >/dev/null 2>&1 || true
-    docker create --name $name --label fettle.config=$hash $args >/dev/null
+    docker create --name $name --label fettle.config=$hash \
+      $args >/dev/null
     for n in $joined; do docker network connect "$$n" $name; done
     docker start $name >/dev/null
     """
@@ -144,7 +156,7 @@ kind container(
   show =
     if !present then "remove"
     else if !exists then "create ($image)"
-    else if word(found, 0) != hash then "recreate (its settings changed)"
+    else if c.config != hash then "recreate (its settings changed)"
     else if !same then "recreate ($image is a new image)"
     else "start"
 

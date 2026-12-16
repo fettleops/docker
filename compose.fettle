@@ -1,12 +1,21 @@
-/* A container of a project, from the words of its `have` line, as
-   `<service> <hash>` when it is up and runs its image's present ID, and as
-   `<service> stale` when not.
+/* A container of a project as the compose probe found it: its service,
+   the hash Compose made it from, and whether it is current: settled, and
+   running its image name's present ID.
    */
-private service(c: [string]) -> string =
-  if settled(word(c, 2), word(c, 3), word(c, 4)) && word(c, 5) == word(c, 6)
-    "${word(c, 0)} ${word(c, 1)}"
-  else
-    "${word(c, 0)} stale"
+private data Member(service: string, hash: string, current: bool)
+
+private member(w: [string]) -> Member = Member(
+  service = word(w, 0),
+  hash = word(w, 1),
+  current = settled(word(w, 2), word(w, 3), word(w, 4))
+    && word(w, 5) == word(w, 6),
+)
+
+/* A member as `<service> <hash>` when it is current, and as
+   `<service> stale` when not, to compare with what the file wants.
+   */
+private service(m: Member) -> string =
+  if m.current then "${m.service} ${m.hash}" else "${m.service} stale"
 
 /* A Compose project: its compose file, written from `content`, and its
    services up, with `docker compose up -d`.
@@ -56,7 +65,7 @@ kind compose(
   val fileHash = tagged(probe.stdout, "file").get(0).orElse("").split(" ")
   val written = word(fileHash, 0) == content.sha256()
   val wanted = tagged(probe.stdout, "want").sort()
-  val containers = tagged(probe.stdout, "have").map(l -> l.split(" "))
+  val containers = tagged(probe.stdout, "have").map(l -> member(l.split(" ")))
   val found = containers.map(c -> service(c)).unique().sort()
   ok = if present then written && found == wanted else containers.length() == 0
   apply =

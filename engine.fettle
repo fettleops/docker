@@ -55,14 +55,32 @@ private role dockerRepository()
 /* Docker Engine, installed from `source`: `"docker"`, Docker's own
    repository (the current Engine and the Compose plugin on every
    distribution it supports), or `"distro"`, the distribution's packages.
+
+   `daemon` is the daemon's configuration, written as
+   `/etc/docker/daemon.json` before the packages are installed, so the
+   daemon's first start reads it; a change restarts the service. With no
+   settings the file is absent and the daemon runs on its defaults.
+
    Each of `users` is put in the `docker` group, which lets it run `docker`
    (and so act as root). The service is started and enabled at boot.
    */
-role docker(source: string = "docker", users: [string] = [])
+role docker(
+  source: string = "docker",
+  users: [string] = [],
+  daemon: {string: json} = {},
+)
   val packages = match source
     "docker" -> dockerPackages
     "distro" -> distroPackages()
     other -> fail "a source is \"docker\" or \"distro\", not \"$other\""
+
+  directory "/etc/docker"
+    mode = 0o755
+  val config = file "/etc/docker/daemon.json"
+    content = daemon.toPrettyJson()
+    mode = 0o644
+    present = daemon.keys().length() > 0
+
   if source == "docker"
     dockerRepository()
   for p in packages
@@ -75,3 +93,4 @@ role docker(source: string = "docker", users: [string] = [])
   service "docker"
     running = true
     enabled = true
+    on config -> restart
