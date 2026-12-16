@@ -1,0 +1,77 @@
+/* Docker Engine on a host: its packages, from Docker's own repository or
+   the distribution's, the users who may run `docker`, and the service.
+   */
+
+// The SHA-256 of Docker's signing key, as Docker publishes it.
+private val debianKey =
+  "1500c1f56fa9e26b9b8f42452a553675796ade0807cdce11975eb98170b3a570"
+
+private val rpmKey =
+  "e6c650e0700b1bf4868b693b30761b926844befc8a0acb7ac0dd9b1faf1b7423"
+
+// Docker's packages, from its own repository.
+private val dockerPackages = [
+  "docker-ce",
+  "docker-ce-cli",
+  "containerd.io",
+  "docker-compose-plugin",
+]
+
+/* The distribution's Docker, with its Compose v2 plugin where it packages
+   one: Debian 12's `docker-compose` is Compose v1, which `docker compose`
+   does not run, so there it has none.
+   */
+private distroPackages() -> [string] = match host.distro
+  Ubuntu(_) -> ["docker.io", "docker-compose-v2"]
+  Debian(release) ->
+    if release >= 13 then ["docker.io", "docker-compose"] else ["docker.io"]
+  Fedora(_) -> ["moby-engine", "docker-compose"]
+  Alpine(_) -> ["docker", "docker-cli-compose"]
+  _ -> fail "fettle knows no Docker package for ${host.distro}"
+
+/* Docker's own repository for the host: download.docker.com, its key
+   pinned by its SHA-256.
+   */
+private role dockerRepository()
+  match host.distro
+    Ubuntu(_) | Debian(_) ->
+      val distro = if host.distro is Ubuntu(_) then "ubuntu" else "debian"
+      aptRepository "docker"
+        uris = ["https://download.docker.com/linux/$distro"]
+        suites = [host.codename.orElse("")]
+        components = ["stable"]
+        key = "https://download.docker.com/linux/$distro/gpg"
+        keySha256 = debianKey
+    Fedora(_) | Rhel(_) ->
+      val distro = if host.distro is Fedora(_) then "fedora" else "rhel"
+      val root = "https://download.docker.com/linux/$distro"
+      rpmRepository "docker-ce"
+        description = "Docker CE Stable"
+        baseurl = "$root/$$releasever/$$basearch/stable"
+        key = "https://download.docker.com/linux/$distro/gpg"
+        keySha256 = rpmKey
+    _ -> fail "Docker has no repository for ${host.distro}: use the distro's"
+
+/* Docker Engine, installed from `source`: `"docker"`, Docker's own
+   repository (the current Engine and the Compose plugin on every
+   distribution it supports), or `"distro"`, the distribution's packages.
+   Each of `users` is put in the `docker` group, which lets it run `docker`
+   (and so act as root). The service is started and enabled at boot.
+   */
+role docker(source: string = "docker", users: [string] = [])
+  val packages = match source
+    "docker" -> dockerPackages
+    "distro" -> distroPackages()
+    other -> fail "a source is \"docker\" or \"distro\", not \"$other\""
+  if source == "docker"
+    dockerRepository()
+  for p in packages
+    package p
+
+  for user in users
+    groupMember "docker"
+      user = user
+
+  service "docker"
+    running = true
+    enabled = true

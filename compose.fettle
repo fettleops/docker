@@ -1,0 +1,94 @@
+/* A container of a project, from the words of its `have` line, as
+   `<service> <hash>` when it is up and runs its image's present ID, and as
+   `<service> stale` when not.
+   */
+private service(c: [string]) -> string =
+  if settled(word(c, 2), word(c, 3), word(c, 4)) && word(c, 5) == word(c, 6)
+    "${word(c, 0)} ${word(c, 1)}"
+  else
+    "${word(c, 0)} stale"
+
+/* A Compose project: its compose file, written from `content`, and its
+   services up, with `docker compose up -d`.
+
+   The probe reads the file's SHA-256, the hash `docker compose config
+   --hash` gives each service, and, for each of the project's containers,
+   its service, the hash Compose labelled it with when it made it, whether
+   it is running, and whether the image it runs is still the one its image
+   name gives on the host. The project is in sync when the file holds
+   `content` and every service has its containers, made from its present
+   hash and image and up, with none left over; otherwise the file is
+   written (checked first with `docker compose config`) and the project is
+   brought up, which makes again only the containers whose service
+   changed and removes those of services no longer in the file.
+
+   Files the project reads that this resource does not write (an `.env`
+   beside the compose file, a service's `env_file`, a mounted config) are
+   read by Compose only when it runs: a `file` that writes one fires `up`
+   (for what changes a service's settings: its environment) or `restart`
+   (for what a service reads as it starts: a mounted file).
+
+   With `present = false` the project is taken down (`docker compose
+   down`: its containers and networks, not its volumes) and the compose
+   file removed.
+   */
+kind compose(
+  dir: path,
+  content: string = "",
+  file: string = "compose.yaml",
+  project: string? = none,
+  present: bool = true,
+)
+  val name = project.orElse(dir.basename())
+  val yaml = pathJoin(dir, file)
+  probe = sh"""
+    docker compose version >/dev/null || exit
+    echo "file $$(sha256sum < $yaml 2>/dev/null)"
+    docker compose -p $name -f $yaml config --hash '*' 2>/dev/null |
+      sed 's/^/want /'
+    for c in $$(docker ps -aq --filter label=com.docker.compose.project=$name)
+    do
+      set -- $$(docker inspect --format $serviceState "$$c")
+      now=$$(docker image inspect --format '{{.Id}}' "$$7" 2>/dev/null)
+      echo "have $$1 $$2 $$3 $$4 $$5 $$6 $$now"
+    done
+    """
+  val fileHash = tagged(probe.stdout, "file").get(0).orElse("").split(" ")
+  val written = word(fileHash, 0) == content.sha256()
+  val wanted = tagged(probe.stdout, "want").sort()
+  val containers = tagged(probe.stdout, "have").map(l -> l.split(" "))
+  val found = containers.map(c -> service(c)).unique().sort()
+  ok = if present then written && found == wanted else containers.length() == 0
+  apply =
+    if !present
+      sh"""
+        set -e
+        cd /
+        docker compose -p $name down --remove-orphans
+        rm -f $yaml
+        """
+    else if content == ""
+      fail "a compose project needs its `content`"
+    else
+      sh"""
+        set -e
+        mkdir -p $dir
+        cat > $yaml.fettle-new
+        docker compose -p $name -f $yaml.fettle-new config -q ||
+          { rm -f $yaml.fettle-new; exit 1; }
+        mv $yaml.fettle-new $yaml
+        docker compose -p $name -f $yaml up -d --remove-orphans
+        """.stdin(content)
+  makes = [dir]
+  action up = cmd"docker compose -p $name -f $yaml up -d --remove-orphans"
+  action restart = cmd"docker compose -p $name -f $yaml restart"
+  show =
+    if !present
+      "down"
+    else if containers.length() == 0
+      "up"
+    else if !written
+      "up (the compose file changed)"
+    else
+      "up (${found.filter(f -> !wanted.contains(f)).length()} of "
+        + "${containers.length()} containers stale or stopped)"

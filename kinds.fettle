@@ -1,0 +1,177 @@
+/* Docker's objects as resource kinds: an image, a container, a network, a
+   volume and a Compose project. Each probes with the `docker` command, so
+   on a host without Docker yet the plan waits for the `docker` role
+   declared before it, and probes again once that has run.
+   */
+
+/* Whether a container's state is as declared: running, or, where its
+   restart policy is `no`, ended with status 0, its work done.
+   */
+private settled(running: string, code: string, policy: string) -> bool =
+  running == "true" || code == "0" && policy == "no"
+
+// The word at `i` of a line of the probe's output, or "".
+private word(words: [string], i: int) -> string = words.get(i).orElse("")
+
+/* What the container probe reads of a container, as `docker inspect`'s
+   template: its settings' hash, its image's ID, and its state.
+   */
+private val containerState = [
+  "container",
+  """{{index .Config.Labels "fettle.config"}}""",
+  "{{.Image}}",
+  "{{.State.Running}}",
+  "{{.State.ExitCode}}",
+  "{{.HostConfig.RestartPolicy.Name}}",
+].mkString(" ")
+
+/* What the compose probe reads of a project's container: its service, the
+   hash Compose made it from, its state, the ID of the image it runs, and
+   that image's name.
+   */
+private val serviceState = [
+  """{{index .Config.Labels "com.docker.compose.service"}}""",
+  """{{index .Config.Labels "com.docker.compose.config-hash"}}""",
+  "{{.State.Running}}",
+  "{{.State.ExitCode}}",
+  "{{.HostConfig.RestartPolicy.Name}}",
+  "{{.Image}}",
+  "{{.Config.Image}}",
+].mkString(" ")
+
+/* The probe's lines that start with `tag `, without the tag. */
+private tagged(out: string, tag: string) -> [string] = out.split("\n")
+  .filter(l -> l.startsWith("$tag "))
+  .map(l -> l.replace("$tag ", ""))
+
+/* An image in the host's image store, named by a tag (`nginx:1.27`) or a
+   digest (`nginx@sha256:…`). It is pulled when the host has no image of
+   that name; a tag that moves on the registry is not pulled again, so a
+   new version is a new tag. With `present = false` the image is removed,
+   which Docker refuses while a container uses it.
+   */
+kind image(name: string, present: bool = true)
+  probe = cmd"docker image inspect --format {{.Id}} $name"
+  ok = (probe.exit == 0) == present
+  apply = if present then cmd"docker pull $name" else cmd"docker rmi $name"
+  show = if present then "pull" else "remove"
+
+/* A container, made with `docker create` and started, running `image`.
+
+   The declared settings' SHA-256 is the container's label `fettle.config`.
+   The probe reads that label, the ID of the image the container runs, the
+   ID `image` names on the host now, and whether it is running, so it is in
+   sync exactly when it was made from these settings and this image and is
+   up. Anything else recreates it: removed (`docker rm -f`) and made again.
+   A container that is only stopped is started.
+
+   `env` values are plain text: they are in the `docker create` command
+   line and in `docker inspect`. A secret goes in `envFile`, a file on the
+   host (written 0600 by a `file` whose content is the secret), which the
+   docker command reads itself; as the probe cannot see that file's text,
+   the `file` fires `recreate` when it changes.
+
+   The first of `networks` is given to `docker create`, the others are
+   connected before the container starts; a network the host lacks is
+   made, as `docker network create` makes one (declare a `network` for any
+   other). With none the container is on Docker's default bridge.
+   */
+kind container(
+  name: string,
+  image: string,
+  command: [string] = [],
+  ports: [string] = [],
+  volumes: [string] = [],
+  env: {string: string} = {},
+  envFile: path? = none,
+  restart: string = "unless-stopped",
+  networks: [string] = [],
+  present: bool = true,
+)
+  probe = sh"""
+    docker inspect --type container --format $containerState $name
+    docker image inspect --format 'image {{.Id}}' $image
+    """
+  val envFiles = match envFile
+    none -> []
+    f -> ["--env-file=$f"]
+  val envs = env.keys().map(k -> "--env=$k=${env.get(k).orElse("")}")
+  val nets = networks.unique()
+  // What the container is made from, hashed into its `fettle.config` label.
+  val settings = {
+    "image": [image],
+    "command": command,
+    "ports": ports,
+    "volumes": volumes,
+    "env": envs + envFiles,
+    "restart": [restart],
+    "networks": nets,
+  }
+  val hash = settings.toJson().sha256()
+  val found = tagged(probe.stdout, "container").get(0).orElse("").split(" ")
+  val now = tagged(probe.stdout, "image").get(0).orElse("")
+  val exists = word(found, 0) != ""
+  val same = word(found, 0) == hash && word(found, 1) == now
+  val up = settled(word(found, 2), word(found, 3), word(found, 4))
+  ok = if present then same && up else !exists
+
+  val first = nets.get(0).orElse("")
+  val joined = nets.filter(n -> n != first)
+  val args = (if first == "" then [] else ["--network=$first"])
+    + ["--restart=$restart"]
+    + ports.map(p -> "--publish=$p")
+    + volumes.map(v -> "--volume=$v")
+    + envs
+    + envFiles
+    + [image]
+    + command
+  val replace = sh"""
+    set -e
+    for n in $nets; do
+      docker network inspect "$$n" >/dev/null 2>&1 ||
+        docker network create "$$n" >/dev/null
+    done
+    docker rm -f $name >/dev/null 2>&1 || true
+    docker create --name $name --label fettle.config=$hash $args >/dev/null
+    for n in $joined; do docker network connect "$$n" $name; done
+    docker start $name >/dev/null
+    """
+  apply =
+    if !present then cmd"docker rm -f $name"
+    else if exists && same then cmd"docker start $name"
+    else replace
+  action recreate = replace
+  show =
+    if !present then "remove"
+    else if !exists then "create ($image)"
+    else if word(found, 0) != hash then "recreate (its settings changed)"
+    else if !same then "recreate ($image is a new image)"
+    else "start"
+
+/* A network, made with `docker network create`. A network whose driver
+   differs from `driver` cannot be planned: containers may be on it, so it
+   is removed (`present = false`) and declared again by hand.
+   */
+kind network(name: string, driver: string = "bridge", present: bool = true)
+  probe = cmd"docker network inspect --format {{.Driver}} $name"
+  val found = if probe.exit == 0 then probe.stdout.trim() else ""
+  ok = if present then found == driver else found == ""
+  apply =
+    if !present then cmd"docker network rm $name"
+    else if found == "" then cmd"docker network create --driver $driver $name"
+    else fail "network $name has the driver $found, not $driver"
+  show = if present then "create ($driver)" else "remove"
+
+/* A named volume, made with `docker volume create`. With `present = false`
+   it is removed with its data, which Docker refuses while a container
+   uses it. A volume whose driver differs from `driver` cannot be planned.
+   */
+kind volume(name: string, driver: string = "local", present: bool = true)
+  probe = cmd"docker volume inspect --format {{.Driver}} $name"
+  val found = if probe.exit == 0 then probe.stdout.trim() else ""
+  ok = if present then found == driver else found == ""
+  apply =
+    if !present then cmd"docker volume rm $name"
+    else if found == "" then cmd"docker volume create --driver $driver $name"
+    else fail "volume $name has the driver $found, not $driver"
+  show = if present then "create ($driver)" else "remove"

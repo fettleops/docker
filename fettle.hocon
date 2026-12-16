@@ -1,0 +1,5 @@
+package {
+  name = "docker"
+  description = "Docker Engine; images, containers, networks, volumes, Compose"
+  license = "ISC"
+}

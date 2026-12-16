@@ -1,0 +1,36 @@
+import docker.{compose, container, docker, network}
+
+/* Docker, a web container on its own network with its API token from the
+   vault, and a Compose project beside it.
+   */
+role app(token: secret)
+  docker(users = ["deploy"])
+
+  network "app"
+
+  directory "/etc/app"
+    mode = 0o755
+  val env = file "/etc/app/web.env"
+    content = secret.concat("API_TOKEN=", token, "\n")
+    mode = 0o600
+
+  container "web"
+    image = "nginx:1.27-alpine"
+    ports = ["8080:80"]
+    env = { "TZ": "UTC" }
+    envFile = "/etc/app/web.env"
+    networks = ["app"]
+    on env -> recreate
+
+  compose "/srv/whoami"
+    content = """
+      services:
+        whoami:
+          image: traefik/whoami:v1.10
+          ports: ["8081:80"]
+      """
+
+group web
+  host web1 at "203.0.113.10"
+
+apply web as h -> app(secret.vault("secrets.vault", "apiToken"))
