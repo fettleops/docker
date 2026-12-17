@@ -2,7 +2,22 @@
    volume and a Compose project. Each probes with the `docker` command, so
    on a host without Docker yet the plan waits for the `docker` role
    declared before it, and probes again once that has run.
+
+   Each probe first asks the Docker daemon for its version. Where the
+   `docker` command is there but the daemon does not answer, the probe
+   prints `daemon-down` alone, and the resource stops with Docker's own
+   message: nothing it reads of Docker can be known, and planning it as
+   if its object were missing would make it again.
    */
+
+/* The probe's output, unless it found the Docker daemon not answering,
+   where the resource stops with what `docker` said on standard error.
+   */
+private reached(out: string, err: string) -> string =
+  if out.trim() == "daemon-down"
+    fail "the Docker daemon is not answering: ${err.trim()}"
+  else
+    out
 
 /* Whether a container's state is as declared: running, or, where its
    restart policy is `no`, ended with status 0, its work done.
@@ -51,6 +66,34 @@ private val serviceState = [
   "{{.Config.Image}}",
 ].mkString(" ")
 
+/* Whether `volumes` lists exactly the named volumes `mounts` uses, each
+   mount's source that is not a host path; the resource stops when not.
+   */
+private listed(mounts: [string], volumes: [string]) -> bool = agree(
+  named(mounts).filter(v -> !volumes.contains(v)).mkString(", "),
+  volumes.filter(v -> !named(mounts).contains(v)).mkString(", "),
+)
+
+// The named volumes `mounts` uses: each source that is not a host path.
+private named(mounts: [string]) -> [string] =
+  mounts.map(m -> mountSource(m)).filter(s -> volumeSource(s)).unique()
+
+// A mount's source: a volume's name or a host path.
+private mountSource(mount: string) -> string =
+  mount.split(":").get(0).orElse("")
+
+// Whether a mount's source names a volume: it is not a host path.
+private volumeSource(s: string) -> bool =
+  s != "" && !s.startsWith("/") && !s.startsWith(".")
+
+/* True when no volume is `unlisted` (mounted, not in `volumes`) or
+   `unused` (in `volumes`, not mounted); the resource stops when one is.
+   */
+private agree(unlisted: string, unused: string) -> bool =
+  if unlisted != "" then fail "mounted, not in `volumes`: $unlisted"
+  else if unused != "" then fail "in `volumes`, not mounted: $unused"
+  else true
+
 /* The probe's lines that start with `tag `, without the tag. */
 private tagged(out: string, tag: string) -> [string] = out.split("\n")
   .filter(l -> l.startsWith("$tag "))
@@ -62,11 +105,18 @@ private tagged(out: string, tag: string) -> [string] = out.split("\n")
    new version is a new tag. With `present = false` the image is removed,
    which Docker refuses while a container uses it.
    */
-kind image(name: string, present: bool = true)
-  probe = cmd"docker image inspect --format {{.Id}} $name"
-  ok = (probe.exit == 0) == present
-  apply = if present then cmd"docker pull $name" else cmd"docker rmi $name"
-  show = if present then "pull" else "remove"
+kind image(name: string)
+  probe = sh"""
+    docker version --format x >/dev/null ||
+      { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
+    docker image inspect --format '{{.Id}}' $name
+    """
+  val found = reached(probe.stdout, probe.stderr).trim() != ""
+  ok = found
+  exists = found
+  apply = cmd"docker pull $name"
+  remove = cmd"docker rmi $name"
+  show = "pull"
 
 /* A container, made with `docker create` and started, running `image`.
 
@@ -83,27 +133,38 @@ kind image(name: string, present: bool = true)
    docker command reads itself; as the probe cannot see that file's text,
    the `file` fires `recreate` when it changes.
 
-   The first of `networks` is given to `docker create`, the others are
-   connected before the container starts; a network the host lacks is
-   made, as `docker network create` makes one (declare a `network` for any
-   other). With none the container is on Docker's default bridge.
+   `networks` and `volumes` name `network` and `volume` resources, so the
+   ones the host declares are made before the container and, when all are
+   declared `present = false`, removed after it, in one apply. The first
+   of `networks` is given to `docker create`, the others are connected
+   before the container starts; with none the container is on Docker's
+   default bridge. A network or volume the program does not declare must
+   be on the host already (`bridge`, `host`).
+
+   `mounts` are the container's `--volume` options as Docker writes them:
+   a named volume (`data:/var/lib/app`) or a host path
+   (`/srv/static:/usr/share/nginx/html:ro`). A named volume a mount uses
+   is listed in `volumes` too, and each of `volumes` is used by a mount.
    */
 kind container(
   name: string,
   image: string,
   command: [string] = [],
   ports: [string] = [],
-  volumes: [string] = [],
+  mounts: [string] = [],
+  volumes: [ref volume] = [],
   env: {string: string} = {},
   envFile: path? = none,
   restart: string = "unless-stopped",
-  networks: [string] = [],
-  present: bool = true,
+  networks: [ref network] = [],
 )
   probe = sh"""
+    docker version --format x >/dev/null ||
+      { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
     docker inspect --type container --format $containerState $name
     docker image inspect --format 'image {{.Id}}' $image
     """
+  val out = reached(probe.stdout, probe.stderr)
   val envFiles = match envFile
     none -> []
     f -> ["--env-file=$f"]
@@ -114,48 +175,43 @@ kind container(
     "image": [image],
     "command": command,
     "ports": ports,
-    "volumes": volumes,
+    "volumes": mounts,
     "env": envs + envFiles,
     "restart": [restart],
     "networks": nets,
   }
   val hash = settings.toJson().sha256()
-  val c = seen(tagged(probe.stdout, "container").get(0).orElse("").split(" "))
-  val now = tagged(probe.stdout, "image").get(0).orElse("")
-  val exists = c.config != ""
+  val line = tagged(out, "container").get(0)
+  val c = seen(line.orElse("").split(" "))
+  val now = tagged(out, "image").get(0).orElse("")
   val same = c.config == hash && c.image == now
-  ok = if present then same && c.up else !exists
+  val made = line != none
+  ok = listed(mounts, volumes) && same && c.up
+  exists = made
 
   val first = nets.get(0).orElse("")
   val joined = nets.filter(n -> n != first)
   val args = (if first == "" then [] else ["--network=$first"])
     + ["--restart=$restart"]
     + ports.map(p -> "--publish=$p")
-    + volumes.map(v -> "--volume=$v")
+    + mounts.map(v -> "--volume=$v")
     + envs
     + envFiles
     + [image]
     + command
   val replace = sh"""
     set -e
-    for n in $nets; do
-      docker network inspect "$$n" >/dev/null 2>&1 ||
-        docker network create "$$n" >/dev/null
-    done
     docker rm -f $name >/dev/null 2>&1 || true
     docker create --name $name --label fettle.config=$hash \
       $args >/dev/null
     for n in $joined; do docker network connect "$$n" $name; done
     docker start $name >/dev/null
     """
-  apply =
-    if !present then cmd"docker rm -f $name"
-    else if exists && same then cmd"docker start $name"
-    else replace
+  apply = if made && same then cmd"docker start $name" else replace
+  remove = cmd"docker rm -f $name"
   action recreate = replace
   show =
-    if !present then "remove"
-    else if !exists then "create ($image)"
+    if !made then "create ($image)"
     else if c.config != hash then "recreate (its settings changed)"
     else if !same then "recreate ($image is a new image)"
     else "start"
@@ -164,26 +220,36 @@ kind container(
    differs from `driver` cannot be planned: containers may be on it, so it
    is removed (`present = false`) and declared again by hand.
    */
-kind network(name: string, driver: string = "bridge", present: bool = true)
-  probe = cmd"docker network inspect --format {{.Driver}} $name"
-  val found = if probe.exit == 0 then probe.stdout.trim() else ""
-  ok = if present then found == driver else found == ""
+kind network(name: string, driver: string = "bridge")
+  probe = sh"""
+    docker version --format x >/dev/null ||
+      { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
+    docker network inspect --format '{{.Driver}}' $name
+    """
+  val found = reached(probe.stdout, probe.stderr).trim()
+  ok = found == driver
+  exists = found != ""
   apply =
-    if !present then cmd"docker network rm $name"
-    else if found == "" then cmd"docker network create --driver $driver $name"
+    if found == "" then cmd"docker network create --driver $driver $name"
     else fail "network $name has the driver $found, not $driver"
-  show = if present then "create ($driver)" else "remove"
+  remove = cmd"docker network rm $name"
+  show = "create ($driver)"
 
 /* A named volume, made with `docker volume create`. With `present = false`
    it is removed with its data, which Docker refuses while a container
    uses it. A volume whose driver differs from `driver` cannot be planned.
    */
-kind volume(name: string, driver: string = "local", present: bool = true)
-  probe = cmd"docker volume inspect --format {{.Driver}} $name"
-  val found = if probe.exit == 0 then probe.stdout.trim() else ""
-  ok = if present then found == driver else found == ""
+kind volume(name: string, driver: string = "local")
+  probe = sh"""
+    docker version --format x >/dev/null ||
+      { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
+    docker volume inspect --format '{{.Driver}}' $name
+    """
+  val found = reached(probe.stdout, probe.stderr).trim()
+  ok = found == driver
+  exists = found != ""
   apply =
-    if !present then cmd"docker volume rm $name"
-    else if found == "" then cmd"docker volume create --driver $driver $name"
+    if found == "" then cmd"docker volume create --driver $driver $name"
     else fail "volume $name has the driver $found, not $driver"
-  show = if present then "create ($driver)" else "remove"
+  remove = cmd"docker volume rm $name"
+  show = "create ($driver)"

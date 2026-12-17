@@ -46,11 +46,12 @@ kind compose(
   content: string = "",
   file: string = "compose.yaml",
   project: string? = none,
-  present: bool = true,
 )
   val name = project.orElse(dir.basename())
   val yaml = pathJoin(dir, file)
   probe = sh"""
+    docker version --format x >/dev/null ||
+      { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
     docker compose version >/dev/null || exit
     echo "file $$(sha256sum < $yaml 2>/dev/null)"
     docker compose -p $name -f $yaml config --hash '*' 2>/dev/null |
@@ -62,21 +63,16 @@ kind compose(
       echo "have $$1 $$2 $$3 $$4 $$5 $$6 $$now"
     done
     """
-  val fileHash = tagged(probe.stdout, "file").get(0).orElse("").split(" ")
-  val written = word(fileHash, 0) == content.sha256()
-  val wanted = tagged(probe.stdout, "want").sort()
-  val containers = tagged(probe.stdout, "have").map(l -> member(l.split(" ")))
+  val out = reached(probe.stdout, probe.stderr)
+  val fileHash = word(tagged(out, "file").get(0).orElse("").split(" "), 0)
+  val written = fileHash == content.sha256()
+  val wanted = tagged(out, "want").sort()
+  val containers = tagged(out, "have").map(l -> member(l.split(" ")))
   val found = containers.map(c -> service(c)).unique().sort()
-  ok = if present then written && found == wanted else containers.length() == 0
+  ok = written && found == wanted
+  exists = fileHash != "" || containers.length() > 0
   apply =
-    if !present
-      sh"""
-        set -e
-        cd /
-        docker compose -p $name down --remove-orphans
-        rm -f $yaml
-        """
-    else if content == ""
+    if content == ""
       fail "a compose project needs its `content`"
     else
       sh"""
@@ -88,13 +84,17 @@ kind compose(
         mv $yaml.fettle-new $yaml
         docker compose -p $name -f $yaml up -d --remove-orphans
         """.stdin(content)
+  remove = sh"""
+    set -e
+    cd /
+    docker compose -p $name down --remove-orphans
+    rm -f $yaml
+    """
   makes = [dir]
   action up = cmd"docker compose -p $name -f $yaml up -d --remove-orphans"
   action restart = cmd"docker compose -p $name -f $yaml restart"
   show =
-    if !present
-      "down"
-    else if containers.length() == 0
+    if containers.length() == 0
       "up"
     else if !written
       "up (the compose file changed)"

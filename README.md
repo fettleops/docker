@@ -105,7 +105,7 @@ What an everyday user writes, beside Ansible's modules:
 role docker(
   source: string = "docker",
   users: [string] = [],
-  daemon: {string: json} = {},
+  daemon: {string: json}? = none,
 )
 ```
 
@@ -113,7 +113,7 @@ role docker(
 |---|---|---|
 | `source` | `"docker"` | `"docker"`: Docker's own repository; `"distro"`: the distribution's packages |
 | `users` | `[]` | Accounts put in the `docker` group |
-| `daemon` | `{}` | The daemon's settings, written as `/etc/docker/daemon.json`; none: no file |
+| `daemon` | `none` | The daemon's settings, written as `/etc/docker/daemon.json`; `none`: the file is not managed |
 
 `daemon` takes [`daemon.json`'s
 settings](https://docs.docker.com/reference/cli/dockerd/#daemon-configuration-file)
@@ -135,10 +135,10 @@ older Engines, and some (Debian 12) no Compose v2 at all.
 
 On every run, in this order, the role:
 
-1. writes `daemon` as `/etc/docker/daemon.json` (`toPrettyJson`, mode
-   `0644`), before the packages, so the daemon's first start already reads
-   it (a `data-root` never sees data written to the default one); with no
-   settings it removes the file, and the daemon runs on its defaults;
+1. where `daemon` is set, writes it as `/etc/docker/daemon.json`
+   (`toPrettyJson`, mode `0644`; `{}` writes `{}`), before the packages, so
+   the daemon's first start already reads it (a `data-root` never sees data
+   written to the default one);
 2. with `source = "docker"`, adds Docker's repository for the host
    (`download.docker.com`, by `host.codename` on Debian and Ubuntu) and its
    signing key, which fettle fetches itself and checks against its pinned
@@ -150,11 +150,14 @@ On every run, in this order, the role:
    Fedora, `docker` and `docker-cli-compose` on Alpine;
 4. puts each of `users` in the `docker` group (`groupMember`), leaving
    their other groups as they are;
-5. starts the `docker` service and enables it at boot, and restarts it
-   when `daemon.json` changed.
+5. starts the `docker` service and enables it at boot, and, where `daemon`
+   is set, restarts it when `daemon.json` changed.
 
-As the role owns `daemon.json`, a host's own hand-written one is replaced,
-or with no `daemon` settings removed: move its settings into `daemon`.
+With `daemon` set the role owns `daemon.json`, and a host's hand-written
+one is replaced: move its settings into `daemon`. Left unset, the file is
+not touched: one written by hand stays as it is, and none is made. Setting
+`daemon` back to unset leaves the last file written in place; `{}` is the
+way to empty it.
 
 A member of `docker` controls the Docker daemon, which runs as root: give
 the group only to accounts you would give `sudo`. The two sources conflict:
@@ -166,6 +169,13 @@ to move a host from one to the other, remove the first's packages
 Each kind probes with the `docker` command. On a host where Docker is still
 to be installed, the plan shows them `(docker is not installed yet)` and
 they are probed again once the `docker` role before them has run.
+
+Where Docker is installed but its daemon does not answer (the service is
+stopped, or failed to start), each resource of these kinds stops the plan
+with Docker's own message, `the Docker daemon is not answering: Cannot
+connect to the Docker daemon at unix:///var/run/docker.sock. …`: what it
+would read of Docker is unknown, and planning it as missing would make it
+again. Start the daemon, then run again.
 
 ### image
 
@@ -194,7 +204,8 @@ container "web"
   image = "nginx:1.27-alpine"
   command = ["nginx", "-g", "daemon off;"]
   ports = ["127.0.0.1:8080:80"]
-  volumes = ["web-data:/usr/share/nginx/html", "/srv/conf:/etc/nginx:ro"]
+  mounts = ["web-data:/usr/share/nginx/html", "/srv/conf:/etc/nginx:ro"]
+  volumes = ["web-data"]
   env = { "TZ": "UTC" }
   envFile = "/etc/app/web.env"
   restart = "always"
@@ -207,17 +218,18 @@ container "web"
 | `image` | (required) | The image, by tag or digest |
 | `command` | `[]` | The command, in place of the image's; `[]` keeps the image's |
 | `ports` | `[]` | Published ports, as `docker run --publish` takes them |
-| `volumes` | `[]` | Volumes and bind mounts, as `--volume` takes them |
+| `mounts` | `[]` | Named volumes and bind mounts, as `--volume` takes them |
+| `volumes` | `[]` | The named volumes `mounts` uses (`[ref volume]`) |
 | `env` | `{}` | Environment variables, in plain text |
 | `envFile` | `none` | A file on the host of `NAME=value` lines (`--env-file`) |
 | `restart` | `"unless-stopped"` | The restart policy: `no`, `always`, `unless-stopped`, `on-failure[:n]` |
-| `networks` | `[]` | Networks to join; `[]` is Docker's default bridge |
+| `networks` | `[]` | Networks to join (`[ref network]`); `[]` is Docker's default bridge |
 | `present` | `true` | `false` removes the container (`docker rm -f`) |
 
 The container is made with `docker create` and started. Its settings (all
-the fields but `present`) are hashed with SHA-256 into its label
-`fettle.config`. It is in sync when that label is the hash of the declared
-settings, it runs the image `image` names on the host now, and it is
+the fields but `volumes` and `present`) are hashed with SHA-256 into its
+label `fettle.config`. It is in sync when that label is the hash of the
+declared settings, it runs the image `image` names on the host now, and it is
 running, or, with `restart = "no"`, ended with status 0. The plan says
 what differs:
 
@@ -229,7 +241,7 @@ what differs:
 - `start`: it is as declared but stopped.
 
 Recreating removes the container (`docker rm -f`) and makes it again, so
-its own writable layer is lost: keep data in `volumes`. A new version of
+its own writable layer is lost: keep data in volumes. A new version of
 the image is deployed by a new `image` tag.
 
 `env` is plain text, seen in `docker inspect` and the `docker create`
@@ -241,8 +253,17 @@ keeps the values in the container's settings, so `docker inspect` shows
 them to whoever may run `docker`.
 
 The first network is given to `docker create`, and the container is
-connected to the others before it starts. A network the host lacks is made
-with Docker's defaults; declare a `network` for any other driver.
+connected to the others before it starts.
+
+`networks` and `volumes` name `network` and `volume` resources (`ref`), so
+fettle orders them as it orders a file and its directory, whichever is
+declared first: the networks and volumes the program declares are made
+before the container, and, when they are all declared `present = false`,
+the container is removed first and they after it, in one run. A network
+or volume the program does not declare must already be on the host
+(Docker's own `bridge` and `host` are). `volumes` lists exactly the named
+volumes among `mounts`, the sources that are not a host path; the plan
+stops on one missing or one extra, so the order cannot silently be lost.
 
 ### network
 
@@ -258,10 +279,10 @@ network "overlay-net"
 | `driver` | `"bridge"` | The network driver |
 | `present` | `true` | `false` removes it (`docker network rm`) |
 
-A network made with another driver cannot be planned, as containers may be
+A network made with another driver cannot be applied, as containers may be
 on it: remove it with `present = false` first. Docker refuses to remove a
-network a container is on; removals run after everything else, in reverse
-order, so a container declared after the network is removed before it.
+network a container is on; a container that names it in `networks` is
+removed before it.
 
 ### volume
 
@@ -275,8 +296,9 @@ volume "app-data"
 | `driver` | `"local"` | The volume driver |
 | `present` | `true` | `false` removes the volume and its data |
 
-As with a network, a volume of another driver cannot be planned, and Docker
-refuses to remove one a container uses.
+As with a network, a volume of another driver cannot be applied, and Docker
+refuses to remove one a container uses; a container that names it in
+`volumes` is removed before it.
 
 ### compose
 
@@ -331,11 +353,24 @@ compose file removed.
 - **Daemon settings.** A change to `daemon` rewrites `daemon.json` and
   restarts Docker; containers with a restart policy come back up.
 - **Removal.** `present = false` on a container, compose project, network,
-  volume or image. Removals run after everything else, in reverse order,
-  so declare a network, volume or image before the containers that use it:
-  then they are removed first, and Docker lets it go. Declared after them,
-  its removal runs first and Docker refuses it while they are there, so it
-  takes a second run.
+  volume or image; the plan marks it `-`. A container is removed before the
+  networks and volumes it names, so one run takes them all away:
+
+  ```fettle
+  network "app"
+    present = false
+  volume "app-data"
+    present = false
+  container "web"
+    image = "nginx:1.27-alpine"
+    mounts = ["app-data:/data"]
+    volumes = ["app-data"]
+    networks = ["app"]
+    present = false
+  ```
+
+  An `image` is not named by a container, so remove it in a later run, or
+  declare it after the containers that use it.
 
 ## Distributions
 

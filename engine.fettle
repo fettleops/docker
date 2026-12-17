@@ -56,10 +56,11 @@ private role dockerRepository()
    repository (the current Engine and the Compose plugin on every
    distribution it supports), or `"distro"`, the distribution's packages.
 
-   `daemon` is the daemon's configuration, written as
+   `daemon` is the daemon's configuration. Set, it is written as
    `/etc/docker/daemon.json` before the packages are installed, so the
-   daemon's first start reads it; a change restarts the service. With no
-   settings the file is absent and the daemon runs on its defaults.
+   daemon's first start reads it, and a change restarts the service; `{}`
+   writes `{}`. Unset, the file is not managed: one written by hand is
+   kept as it is, and none is made.
 
    Each of `users` is put in the `docker` group, which lets it run `docker`
    (and so act as root). The service is started and enabled at boot.
@@ -67,30 +68,39 @@ private role dockerRepository()
 role docker(
   source: string = "docker",
   users: [string] = [],
-  daemon: {string: json} = {},
+  daemon: {string: json}? = none,
 )
   val packages = match source
     "docker" -> dockerPackages
     "distro" -> distroPackages()
     other -> fail "a source is \"docker\" or \"distro\", not \"$other\""
 
-  directory "/etc/docker"
-    mode = 0o755
-  val config = file "/etc/docker/daemon.json"
-    content = daemon.toPrettyJson()
-    mode = 0o644
-    present = daemon.keys().length() > 0
+  match daemon
+    none ->
+      engine(source, packages, users)
+      service "docker"
+        running = true
+        enabled = true
+    settings ->
+      directory "/etc/docker"
+        mode = 0o755
+      val config = file "/etc/docker/daemon.json"
+        content = settings.toPrettyJson()
+        mode = 0o644
+      engine(source, packages, users)
+      service "docker"
+        running = true
+        enabled = true
+        on config -> restart
 
+/* Docker's packages, from Docker's repository where `source` is
+   `"docker"`, and the `docker` group's members.
+   */
+private role engine(source: string, packages: [string], users: [string])
   if source == "docker"
     dockerRepository()
   for p in packages
     package p
-
   for user in users
     groupMember "docker"
       user = user
-
-  service "docker"
-    running = true
-    enabled = true
-    on config -> restart
