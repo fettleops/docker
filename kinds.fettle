@@ -133,13 +133,14 @@ kind image(name: string)
    docker command reads itself; as the probe cannot see that file's text,
    the `file` fires `recreate` when it changes.
 
-   `networks` and `volumes` name `network` and `volume` resources, so the
-   ones the host declares are made before the container and, when all are
-   declared `present = false`, removed after it, in one apply. The first
-   of `networks` is given to `docker create`, the others are connected
-   before the container starts; with none the container is on Docker's
-   default bridge. A network or volume the program does not declare must
-   be on the host already (`bridge`, `host`).
+   `image`, `networks` and `volumes` name `image`, `network` and `volume`
+   resources, so the ones the host declares are made before the container
+   and, when all are declared `present = false`, removed after it, in one
+   apply. The first of `networks` is given to `docker create`, the others
+   are connected before the container starts; with none the container is
+   on Docker's default bridge. A network or volume the program does not
+   declare must be on the host already (`bridge`, `host`); an image it
+   does not declare is pulled by `docker create`.
 
    `mounts` are the container's `--volume` options as Docker writes them:
    a named volume (`data:/var/lib/app`) or a host path
@@ -148,7 +149,7 @@ kind image(name: string)
    */
 kind container(
   name: string,
-  image: string,
+  image: ref image,
   command: [string] = [],
   ports: [string] = [],
   mounts: [string] = [],
