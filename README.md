@@ -170,12 +170,18 @@ Each kind probes with the `docker` command. On a host where Docker is still
 to be installed, the plan shows them `(docker is not installed yet)` and
 they are probed again once the `docker` role before them has run.
 
-Where Docker is installed but its daemon does not answer (the service is
-stopped, or failed to start), each resource of these kinds stops the plan
-with Docker's own message, `the Docker daemon is not answering: Cannot
-connect to the Docker daemon at unix:///var/run/docker.sock. …`: what it
-would read of Docker is unknown, and planning it as missing would make it
-again. Start the daemon, then run again.
+Each kind needs the `docker` service (`needs = service "docker"`), so its
+resources come after the `docker` role's service. Where the daemon is
+stopped and the plan starts it, they show
+`(waits for service docker to start)` and are probed once it runs, so one
+apply starts the daemon and converges them.
+
+Where the daemon does not answer and nothing in the plan starts it (the
+`docker` role is not applied to the host, or the daemon failed to start),
+each resource of these kinds stops the plan with Docker's own message,
+`the Docker daemon is not answering: Cannot connect to the Docker daemon at
+unix:///var/run/docker.sock. …`: what it would read of Docker is unknown,
+and planning it as missing would make it again.
 
 ### image
 

@@ -3,11 +3,15 @@
    on a host without Docker yet the plan waits for the `docker` role
    declared before it, and probes again once that has run.
 
+   Each needs the `docker` service: where the plan starts the daemon,
+   the resource waits for that start and is probed once it runs.
+
    Each probe first asks the Docker daemon for its version. Where the
-   `docker` command is there but the daemon does not answer, the probe
-   prints `daemon-down` alone, and the resource stops with Docker's own
-   message: nothing it reads of Docker can be known, and planning it as
-   if its object were missing would make it again.
+   `docker` command is there but the daemon does not answer, and nothing
+   starts it, the probe prints `daemon-down` alone, and the resource
+   stops with Docker's own message: nothing it reads of Docker can be
+   known, and planning it as if its object were missing would make it
+   again.
    */
 
 /* The probe's output, unless it found the Docker daemon not answering,
@@ -106,6 +110,7 @@ private tagged(out: string, tag: string) -> [string] = out.split("\n")
    which Docker refuses while a container uses it.
    */
 kind image(name: string)
+  needs = service "docker"
   probe = sh"""
     docker version --format x >/dev/null ||
       { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
@@ -159,6 +164,7 @@ kind container(
   restart: string = "unless-stopped",
   networks: [ref network] = [],
 )
+  needs = service "docker"
   probe = sh"""
     docker version --format x >/dev/null ||
       { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
@@ -222,6 +228,7 @@ kind container(
    is removed (`present = false`) and declared again by hand.
    */
 kind network(name: string, driver: string = "bridge")
+  needs = service "docker"
   probe = sh"""
     docker version --format x >/dev/null ||
       { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
@@ -241,6 +248,7 @@ kind network(name: string, driver: string = "bridge")
    uses it. A volume whose driver differs from `driver` cannot be planned.
    */
 kind volume(name: string, driver: string = "local")
+  needs = service "docker"
   probe = sh"""
     docker version --format x >/dev/null ||
       { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }

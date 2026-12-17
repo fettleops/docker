@@ -49,6 +49,7 @@ kind compose(
 )
   val name = project.orElse(dir.basename())
   val yaml = pathJoin(dir, file)
+  needs = service "docker"
   probe = sh"""
     docker version --format x >/dev/null ||
       { [ $$? = 127 ] && exit 127; echo daemon-down; exit; }
