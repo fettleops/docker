@@ -221,7 +221,7 @@ container "web"
 | Field | Default | Meaning |
 |---|---|---|
 | title | — | The container's name |
-| `image` | (required) | The image, by tag or digest |
+| `image` | (required) | The image, by tag or digest (`ref image`) |
 | `command` | `[]` | The command, in place of the image's; `[]` keeps the image's |
 | `ports` | `[]` | Published ports, as `docker run --publish` takes them |
 | `mounts` | `[]` | Named volumes and bind mounts, as `--volume` takes them |
@@ -261,15 +261,16 @@ them to whoever may run `docker`.
 The first network is given to `docker create`, and the container is
 connected to the others before it starts.
 
-`networks` and `volumes` name `network` and `volume` resources (`ref`), so
-fettle orders them as it orders a file and its directory, whichever is
-declared first: the networks and volumes the program declares are made
-before the container, and, when they are all declared `present = false`,
-the container is removed first and they after it, in one run. A network
-or volume the program does not declare must already be on the host
-(Docker's own `bridge` and `host` are). `volumes` lists exactly the named
-volumes among `mounts`, the sources that are not a host path; the plan
-stops on one missing or one extra, so the order cannot silently be lost.
+`image`, `networks` and `volumes` name `image`, `network` and `volume`
+resources (`ref`), so fettle orders them as it orders a file and its
+directory, whichever is declared first: the image, networks and volumes the
+program declares are made before the container, and, when they are all
+declared `present = false`, the container is removed first and they after
+it, in one run. An image the program does not declare is pulled as the
+container is made; a network or volume it does not declare must already be
+on the host (Docker's own `bridge` and `host` are). `volumes` lists exactly
+the named volumes among `mounts`, the sources that are not a host path; the
+plan stops on one missing or one extra, so the order cannot silently be lost.
 
 ### network
 
@@ -310,7 +311,7 @@ refuses to remove one a container uses; a container that names it in
 
 ```fettle
 compose "/srv/app"
-  content = render("templates/compose.yaml", app)
+  content = render("compose.yaml.tmpl", app = app)
 compose "/srv/old"
   present = false
 ```
@@ -360,12 +361,14 @@ compose file removed.
   restarts Docker; containers with a restart policy come back up.
 - **Removal.** `present = false` on a container, compose project, network,
   volume or image; the plan marks it `-`. A container is removed before the
-  networks and volumes it names, so one run takes them all away:
+  image, networks and volumes it names, so one run takes them all away:
 
   ```fettle
   network "app"
     present = false
   volume "app-data"
+    present = false
+  image "nginx:1.27-alpine"
     present = false
   container "web"
     image = "nginx:1.27-alpine"
@@ -374,9 +377,6 @@ compose file removed.
     networks = ["app"]
     present = false
   ```
-
-  An `image` is not named by a container, so remove it in a later run, or
-  declare it after the containers that use it.
 
 ## Distributions
 
